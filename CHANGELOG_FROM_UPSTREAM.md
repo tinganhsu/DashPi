@@ -23,7 +23,7 @@ Where each upstream was last synced. Start the next sync from here, and update t
 
 | Upstream | Synced up to | How | In this repo |
 |---|---|---|---|
-| SHagler2/DashPi | `4f0590e` (2026-10-25) | `git merge` (shared history) | merge `b8a7166` |
+| SHagler2/DashPi | `0814c89` (2026-11-15) | `git merge` (shared history) | merge `c14e107` |
 | fatihak/InkyPi | `2099411` (2026-11-04) | manual port (no shared history, so no merge or cherry-pick) | `a16456d` |
 
 - **Next fatihak sync:** clone fatihak/InkyPi, read `git log 2099411..main` and `git diff 2099411 main`, and port item by item.
