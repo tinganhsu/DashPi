@@ -105,6 +105,58 @@ def _raise_for_1min_status(resp, action: str) -> None:
         raise RuntimeError(f"{action}: {e}") from e
 
 
+ONE_MIN_RETRY_BACKOFF_SECONDS = (2, 6, 15)
+ONE_MIN_MAX_ATTEMPTS = len(ONE_MIN_RETRY_BACKOFF_SECONDS) + 1
+ONE_MIN_RETRY_STATUS_CODES = (502, 503, 504)
+
+
+def _is_connect_failure(exc) -> bool:
+    """True when the request never reached 1min.ai (DNS, refused, connect timeout)."""
+    import requests
+    from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
+
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return True
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        reason = getattr(exc.args[0], "reason", None) if exc.args else None
+        return isinstance(reason, (NewConnectionError, ConnectTimeoutError))
+    return False
+
+
+def _is_retryable_1min_error(exc, idempotent: bool) -> bool:
+    """Retry transient failures only.
+
+    Non-idempotent calls (image edit, which spends credits) retry only when the
+    request provably never reached the server, or on gateway errors. Idempotent
+    calls (asset upload, image download) also retry timeouts and dropped connections.
+    """
+    import requests
+
+    if _is_connect_failure(exc):
+        return True
+    response = getattr(getattr(exc, "__cause__", None), "response", None)
+    if getattr(response, "status_code", None) in ONE_MIN_RETRY_STATUS_CODES:
+        return True
+    if idempotent and isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
+        return True
+    return False
+
+
+def _call_1min_with_retry(action: str, call, idempotent: bool):
+    for attempt in range(1, ONE_MIN_MAX_ATTEMPTS + 1):
+        try:
+            return call()
+        except Exception as exc:
+            if attempt >= ONE_MIN_MAX_ATTEMPTS or not _is_retryable_1min_error(exc, idempotent):
+                raise
+            delay = ONE_MIN_RETRY_BACKOFF_SECONDS[attempt - 1]
+            logger.warning(
+                f"{action} transient error on attempt {attempt}/{ONE_MIN_MAX_ATTEMPTS}, "
+                f"retrying in {delay}s: {str(exc)[:200]}"
+            )
+            time.sleep(delay)
+
+
 GEMINI_IMAGE_MODELS = [
     "gemini-nano-banana-2.1",
     "gemini-3.1-flash-lite-image",
@@ -690,8 +742,8 @@ class AIPhotoStylist(BasePlugin):
             size_desc = f"{prompt_object['width']}x{prompt_object['height']}"
         logger.info(f"Editing image via 1min.ai: model={model}, source={source_path}, size={size_desc or 'default'}")
 
-        try:
-            resp = requests.post(
+        def edit_request():
+            response = requests.post(
                 ONE_MIN_FEATURES_URL,
                 headers=_one_min_headers(api_key),
                 json={
@@ -701,7 +753,11 @@ class AIPhotoStylist(BasePlugin):
                 },
                 timeout=(10, 180),
             )
-            _raise_for_1min_status(resp, "1min.ai image edit request failed")
+            _raise_for_1min_status(response, "1min.ai image edit request failed")
+            return response
+
+        try:
+            resp = _call_1min_with_retry("1min.ai image edit", edit_request, idempotent=False)
         except Exception as e:
             if isinstance(e, RuntimeError):
                 raise
@@ -711,9 +767,13 @@ class AIPhotoStylist(BasePlugin):
         if not image_url:
             raise RuntimeError("1min.ai returned no usable image URL.")
 
+        def download():
+            response = requests.get(image_url, timeout=(10, 60))
+            response.raise_for_status()
+            return response
+
         try:
-            r = requests.get(image_url, timeout=(10, 60))
-            r.raise_for_status()
+            r = _call_1min_with_retry("1min.ai image download", download, idempotent=True)
             image = Image.open(BytesIO(r.content)).convert("RGB")
             return image
         except Exception as e:
@@ -730,14 +790,19 @@ class AIPhotoStylist(BasePlugin):
             image.save(buf, format="JPEG", quality=92)
         buf.seek(0)
 
-        try:
-            resp = requests.post(
+        def upload():
+            buf.seek(0)
+            response = requests.post(
                 ONE_MIN_ASSETS_URL,
                 headers={"API-KEY": api_key},
                 files={"asset": ("source.jpg", buf, "image/jpeg")},
                 timeout=(10, 60),
             )
-            _raise_for_1min_status(resp, "1min.ai asset upload failed")
+            _raise_for_1min_status(response, "1min.ai asset upload failed")
+            return response
+
+        try:
+            resp = _call_1min_with_retry("1min.ai asset upload", upload, idempotent=True)
         except Exception as e:
             if isinstance(e, RuntimeError):
                 raise

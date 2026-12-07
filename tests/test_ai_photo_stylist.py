@@ -994,3 +994,152 @@ def test_upload_without_browser_thumbnail_returns_thumbnail_route(client, monkey
     )
 
     assert resp.get_json()["thumbnail_url"].startswith("/plugin/ai_photo_stylist/thumbnail/upload/source.png?v=")
+
+
+def _dns_error():
+    import requests
+    from urllib3.exceptions import MaxRetryError, NewConnectionError
+
+    reason = NewConnectionError(None, "Failed to resolve 'api.1min.ai'")
+    return requests.exceptions.ConnectionError(MaxRetryError(None, "/api/assets", reason=reason))
+
+
+def _http_error_response(status):
+    import requests
+
+    resp = MagicMock()
+    resp.status_code = status
+    err = requests.exceptions.HTTPError(f"{status} Error")
+    err.response = resp
+    resp.raise_for_status.side_effect = err
+    resp.json.return_value = {}
+    return resp
+
+
+def _ok_response(body=None):
+    resp = MagicMock()
+    resp.raise_for_status.return_value = None
+    resp.json.return_value = body
+    return resp
+
+
+@pytest.fixture
+def source_1min(plugin):
+    path = plugin._test_upload_dir / "source_retry.png"
+    _create_test_image(path)
+    return path
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    import plugins.ai_photo_stylist.ai_photo_stylist as module
+
+    recorded = []
+    monkeypatch.setattr(module.time, "sleep", recorded.append)
+    return recorded
+
+
+def test_1min_upload_retries_dns_failure_then_succeeds(plugin, source_1min, sleeps, monkeypatch):
+    import requests
+
+    calls = []
+
+    def fake_post(url, **kwargs):
+        kwargs["files"]["asset"][1].read()  # consume the buffer like a real upload
+        calls.append(url)
+        if len(calls) == 1:
+            raise _dns_error()
+        return _ok_response({"asset": {"key": "images/source.jpg"}})
+
+    monkeypatch.setattr(requests, "post", fake_post)
+
+    assert plugin._upload_1min_asset("key", source_1min) == "images/source.jpg"
+    assert len(calls) == 2
+    assert sleeps == [2]
+
+
+def test_1min_upload_gives_up_after_max_attempts(plugin, source_1min, sleeps, monkeypatch):
+    import requests
+
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        raise _dns_error()
+
+    monkeypatch.setattr(requests, "post", fake_post)
+
+    with pytest.raises(RuntimeError, match="asset upload failed"):
+        plugin._upload_1min_asset("key", source_1min)
+    assert len(calls) == 4
+    assert sleeps == [2, 6, 15]
+
+
+def test_1min_upload_does_not_retry_client_errors(plugin, source_1min, sleeps, monkeypatch):
+    import requests
+
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        return _http_error_response(400)
+
+    monkeypatch.setattr(requests, "post", fake_post)
+
+    with pytest.raises(RuntimeError, match="asset upload failed"):
+        plugin._upload_1min_asset("key", source_1min)
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+def _edit_flow_post(edit_results, edit_calls):
+    def fake_post(url, **kwargs):
+        if kwargs.get("files") is not None:
+            kwargs["files"]["asset"][1].read()
+            return _ok_response({"asset": {"key": "images/source.jpg"}})
+        edit_calls.append(url)
+        result = edit_results[len(edit_calls) - 1]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    return fake_post
+
+
+def test_1min_edit_retries_dns_failure_and_gateway_errors(plugin, source_1min, sleeps, monkeypatch):
+    import requests
+
+    png = BytesIO()
+    Image.new("RGB", (64, 64), "green").save(png, format="PNG")
+    download = _ok_response()
+    download.content = png.getvalue()
+
+    edit_calls = []
+    results = [
+        _dns_error(),
+        _http_error_response(503),
+        _ok_response({"aiRecord": {"temporaryUrl": "https://asset.1min.ai/out.png"}}),
+    ]
+    monkeypatch.setattr(requests, "post", _edit_flow_post(results, edit_calls))
+    monkeypatch.setattr(requests, "get", lambda url, **kw: download)
+
+    img = plugin._generate_with_1min("key", "gpt-image-2.5-flare", source_1min, "prompt", (800, 480))
+
+    assert_valid_image(img)
+    assert len(edit_calls) == 3
+    assert sleeps == [2, 6]
+
+
+def test_1min_edit_does_not_retry_read_timeout(plugin, source_1min, sleeps, monkeypatch):
+    # The request may already have been accepted (and billed); retrying could double-charge.
+    import requests
+
+    edit_calls = []
+    monkeypatch.setattr(
+        requests, "post", _edit_flow_post([requests.exceptions.ReadTimeout("slow")], edit_calls)
+    )
+
+    with pytest.raises(RuntimeError, match="image edit request failed"):
+        plugin._generate_with_1min("key", "gpt-image-2.5-flare", source_1min, "prompt", (800, 480))
+    assert len(edit_calls) == 1
+    assert sleeps == []
