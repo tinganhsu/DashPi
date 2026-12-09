@@ -668,3 +668,56 @@ class TestApiKeysBlueprint:
                           data=json.dumps({"entries": []}),
                           content_type="application/json")
         assert resp.status_code == 200
+
+
+class TestLoopItemRefreshMinutes:
+    """The loop item form stores refresh_minutes; clients that omit it get the migration's answer."""
+
+    @pytest.fixture
+    def real(self, flask_app):
+        from model import LoopManager
+        cfg = flask_app.config["DEVICE_CONFIG"]
+        mgr = LoopManager.from_dict({"rotation_interval_seconds": 300, "loops": [
+            {"name": "L", "start_time": "00:00", "end_time": "24:00", "plugin_order": []}]})
+        cfg.get_loop_manager.return_value = mgr
+        cfg.get_plugin.return_value = {"id": "clock", "display_name": "Clock",
+                                       "default_refresh_minutes": 1}
+        return mgr
+
+    def _post(self, client, path, **body):
+        return client.post(path, data=json.dumps(body), content_type="application/json")
+
+    def test_add_stores_the_explicit_value(self, client, real):
+        r = self._post(client, "/add_plugin_to_loop", loop_name="L", plugin_id="clock",
+                       refresh_interval_seconds=1800, refresh_minutes=20, plugin_settings={})
+        assert r.status_code == 200
+        assert real.get_loop("L").plugin_order[0].refresh_minutes == 20
+
+    def test_update_to_zero_clears_it(self, client, real):
+        self._post(client, "/add_plugin_to_loop", loop_name="L", plugin_id="clock",
+                   refresh_minutes=20, plugin_settings={})
+        self._post(client, "/update_plugin_settings", loop_name="L", plugin_id="clock",
+                   refresh_minutes=0, plugin_settings={})
+        ref = real.get_loop("L").plugin_order[0]
+        assert ref.refresh_minutes is None
+        assert "refresh_minutes" not in ref.to_dict()
+
+    def test_junk_value_means_off(self, client, real):
+        self._post(client, "/add_plugin_to_loop", loop_name="L", plugin_id="clock",
+                   refresh_minutes="soon", plugin_settings={})
+        assert real.get_loop("L").plugin_order[0].refresh_minutes is None
+
+    def test_client_without_the_field_gets_the_migration_rule(self, client, real):
+        # clock is live and 60 s < the 300 s rotation -> 1 minute
+        self._post(client, "/add_plugin_to_loop", loop_name="L", plugin_id="clock",
+                   refresh_interval_seconds=60, plugin_settings={})
+        assert real.get_loop("L").plugin_order[0].refresh_minutes == 1
+
+    def test_edit_page_shows_the_current_value_and_loops_page_the_label(self, client, real):
+        self._post(client, "/add_plugin_to_loop", loop_name="L", plugin_id="clock",
+                   refresh_minutes=20, plugin_settings={})
+        page = client.get("/loops").get_data(as_text=True)
+        assert "Redraws every 20 min" in page
+        self._post(client, "/update_plugin_settings", loop_name="L", plugin_id="clock",
+                   refresh_minutes=0, plugin_settings={})
+        assert "Once per turn" in client.get("/loops").get_data(as_text=True)

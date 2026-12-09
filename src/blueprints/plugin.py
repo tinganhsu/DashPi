@@ -25,6 +25,7 @@ def plugin_page(plugin_id):
     # If editing a loop plugin, get existing settings
     existing_settings = {}
     existing_refresh_interval = None
+    existing_refresh_minutes = None
     if edit_mode and loop_name:
         loop = loop_manager.get_loop(loop_name)
         if loop:
@@ -32,6 +33,7 @@ def plugin_page(plugin_id):
             if plugin_ref:
                 existing_settings = plugin_ref.plugin_settings or {}
                 existing_refresh_interval = plugin_ref.refresh_interval_seconds
+                existing_refresh_minutes = plugin_ref.refresh_minutes
 
     # Find the plugin by id
     plugin_config = device_config.get_plugin(plugin_id)
@@ -45,6 +47,7 @@ def plugin_page(plugin_id):
             template_params["loop_add_mode"] = add_mode
             template_params["loop_name"] = loop_name
             template_params["loop_refresh_interval"] = existing_refresh_interval
+            template_params["loop_refresh_minutes"] = existing_refresh_minutes
             display_manager = current_app.config.get('DISPLAY_MANAGER')
             template_params["fast_refresh"] = bool(
                 display_manager and display_manager.display.supports_fast_refresh()

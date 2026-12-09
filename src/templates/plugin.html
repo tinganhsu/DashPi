@@ -31,7 +31,6 @@
         const loopEditMode = {{ loop_edit_mode | default(false) | tojson }};
         const loopAddMode = {{ loop_add_mode | default(false) | tojson }};
         const loopName = {{ loop_name | default('') | tojson }};
-        const loopRefreshInterval = {{ loop_refresh_interval | default(0) | tojson }};
 
         let uploadedFiles = {};
 
@@ -124,6 +123,8 @@
                 const addInterval = addIntervalEl ? (parseInt(addIntervalEl.value) || 30) : 30;
                 const addUnit = addUnitEl ? (parseInt(addUnitEl.value) || 60) : 60;
                 const addRefreshSeconds = addInterval * addUnit;
+                const addRefreshMinutesEl = document.getElementById('editRefreshMinutes');
+                const addRefreshMinutes = addRefreshMinutesEl ? (parseFloat(addRefreshMinutesEl.value) || 0) : 0;
 
                 try {
                     const response = await fetch('{{ url_for("loops.add_plugin_to_loop") }}', {
@@ -133,6 +134,7 @@
                             loop_name: loopName,
                             plugin_id: '{{ plugin.id }}',
                             refresh_interval_seconds: addRefreshSeconds,
+                            refresh_minutes: addRefreshMinutes,
                             plugin_settings: settings
                         })
                     });
@@ -160,6 +162,8 @@
                 const editInterval = editIntervalEl ? (parseInt(editIntervalEl.value) || 30) : 30;
                 const editUnit = editUnitEl ? (parseInt(editUnitEl.value) || 60) : 60;
                 const refreshIntervalSeconds = editInterval * editUnit;
+                const refreshMinutesEl = document.getElementById('editRefreshMinutes');
+                const refreshMinutes = refreshMinutesEl ? (parseFloat(refreshMinutesEl.value) || 0) : 0;
 
                 try {
                     const response = await fetch('{{ url_for("loops.update_plugin_settings") }}', {
@@ -169,7 +173,8 @@
                             loop_name: loopName,
                             plugin_id: '{{ plugin.id }}',
                             plugin_settings: settings,
-                            refresh_interval_seconds: refreshIntervalSeconds
+                            refresh_interval_seconds: refreshIntervalSeconds,
+                            refresh_minutes: refreshMinutes
                         })
                     });
                     const result = await response.json();
@@ -406,40 +411,13 @@
             <!-- Hidden input to pass plugin id -->
             <input type="hidden" name="plugin_id" value="{{ plugin.id }}">
 
-            {% if loop_edit_mode and not hide_refresh_interval %}
+            {% if loop_edit_mode %}
             <div class="form-group">
-                <label class="form-label">Refresh Interval:</label>
-                <div style="display: flex; gap: 10px;">
-                    <input type="number" id="editRefreshInterval" min="1" value="30" class="form-input" style="flex: 1;">
-                    <select id="editIntervalUnit" class="form-input" style="flex: 0 0 120px;">
-                        <option value="1">Seconds</option>
-                        <option value="60">Minutes</option>
-                        <option value="3600">Hours</option>
-                        <option value="86400">Days</option>
-                    </select>
-                </div>
-                <small style="color: var(--text-secondary);">How often to refresh this plugin's data</small>
+                <label class="form-label" for="editRefreshMinutes">Refresh while on screen (minutes):</label>
+                <input type="number" id="editRefreshMinutes" min="0" step="any" class="form-input"
+                       placeholder="off" value="{{ loop_refresh_minutes if loop_refresh_minutes else '' }}">
+                <small style="color: var(--text-secondary);">Blank or 0: drawn once when the loop rotates to it. Otherwise it is redrawn every N minutes while it is showing (10 minutes or more lines up with the clock).</small>
             </div>
-            <script>
-                document.addEventListener('DOMContentLoaded', () => {
-                    const totalSeconds = loopRefreshInterval || 1800;
-                    const intervalInput = document.getElementById('editRefreshInterval');
-                    const unitSelect = document.getElementById('editIntervalUnit');
-                    if (totalSeconds >= 86400 && totalSeconds % 86400 === 0) {
-                        unitSelect.value = '86400';
-                        intervalInput.value = totalSeconds / 86400;
-                    } else if (totalSeconds >= 3600 && totalSeconds % 3600 === 0) {
-                        unitSelect.value = '3600';
-                        intervalInput.value = totalSeconds / 3600;
-                    } else if (totalSeconds >= 60 && totalSeconds % 60 === 0) {
-                        unitSelect.value = '60';
-                        intervalInput.value = totalSeconds / 60;
-                    } else {
-                        unitSelect.value = '1';
-                        intervalInput.value = totalSeconds;
-                    }
-                });
-            </script>
             {% endif %}
 
             <div class="buttons-container">

@@ -3,11 +3,35 @@
 from flask import Blueprint, request, jsonify, current_app, render_template
 from utils.time_utils import calculate_seconds
 from utils.http_client import get_http_session
+from schedule_migration import refresh_minutes_for, tidy_minutes
 import logging
 import requests  # Still needed for exception handling
 
 logger = logging.getLogger(__name__)
 loops_bp = Blueprint("loops", __name__)
+
+
+def _set_refresh_minutes(device_config, loop_manager, plugin_ref, data):
+    """Store how often the item is redrawn while on screen.
+
+    The Edit dialog sends ``refresh_minutes`` (blank or 0 = only when the loop
+    rotates to it). A client that does not send it gets the value the boot
+    migration would have given it, from the settings and interval it did send.
+    """
+    if "refresh_minutes" in data:
+        raw = data["refresh_minutes"]
+        try:
+            minutes = float(raw) if raw not in (None, "") else 0.0
+        except (TypeError, ValueError):
+            minutes = 0.0
+        plugin_ref.refresh_minutes = tidy_minutes(minutes) if minutes > 0 else None
+    else:
+        plugin_ref.refresh_minutes = refresh_minutes_for(
+            device_config.get_plugin(plugin_ref.plugin_id),
+            plugin_ref.plugin_settings,
+            plugin_ref.refresh_interval_seconds,
+            max(5, int(loop_manager.rotation_interval_seconds or 300)),
+        )
 
 @loops_bp.route('/loops')
 def loops_page():
@@ -114,6 +138,7 @@ def add_plugin_to_loop():
     for plugin_ref in loop.plugin_order:
         if plugin_ref.plugin_id == plugin_id:
             plugin_ref.plugin_settings = plugin_settings
+            _set_refresh_minutes(device_config, loop_manager, plugin_ref, data)
             break
 
     device_config.write_config()
@@ -214,6 +239,7 @@ def update_plugin_settings():
         plugin_ref.plugin_settings = plugin_settings
     if refresh_interval:
         plugin_ref.refresh_interval_seconds = refresh_interval
+    _set_refresh_minutes(device_config, loop_manager, plugin_ref, data)
 
     device_config.write_config()
 

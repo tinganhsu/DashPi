@@ -136,7 +136,7 @@
                             </div>
                             <div style="flex: 1;">
                                 <div style="font-weight: 600; font-size: 15px; color: var(--text-primary); margin-bottom: 4px;">{{ plugins.get(plugin_ref.plugin_id, {}).get('display_name', plugin_ref.plugin_id) }}</div>
-                                <div style="font-size: 13px; color: var(--text-secondary); font-weight: 400;">Refreshes every {% if plugin_ref.refresh_interval_seconds < 60 %}{{ plugin_ref.refresh_interval_seconds | int }}s{% else %}{{ (plugin_ref.refresh_interval_seconds / 60) | int }} min{% endif %}</div>
+                                <div style="font-size: 13px; color: var(--text-secondary); font-weight: 400;">{% if plugin_ref.refresh_minutes %}Redraws every {% if plugin_ref.refresh_minutes < 1 %}{{ (plugin_ref.refresh_minutes * 60) | round | int }}s{% elif plugin_ref.refresh_minutes % 60 == 0 %}{{ (plugin_ref.refresh_minutes / 60) | int }} h{% else %}{{ plugin_ref.refresh_minutes }} min{% endif %}{% else %}Once per turn{% endif %}</div>
                             </div>
                             <button type="button"
                                     onclick="refreshPluginNow('{{ loop_item.name }}', '{{ plugin_ref.plugin_id }}')"
