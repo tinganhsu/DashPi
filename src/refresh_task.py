@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from plugins.plugin_registry import get_plugin_instance, PLUGIN_CLASSES
 from utils.image_utils import compute_image_hash
 from model import RefreshInfo, LoopManager
+from loop_schedule import ItemSpec, LoopSpec, SchedState, next_events, parse_hhmm
 from PIL import Image
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,8 @@ SLOW_DISPLAY_MIN_AUTO_REFRESH = 60
 # Minimum pause between auto-refreshes when a render takes longer than the
 # interval, so the web UI still gets CPU time
 MIN_AUTO_REFRESH_GAP = 0.5
+# Longest single wait: the clock can be wrong at boot until NTP syncs, so look again.
+MAX_SCHEDULE_WAIT = 900
 PLUGINS_DIR = os.path.join(SRC_DIR, "plugins")
 
 class RefreshTask:
@@ -84,6 +87,11 @@ class RefreshTask:
                 self.last_loop_rotation_time = None
         else:
             self.last_loop_rotation_time = None
+
+        # Loop shown last (in memory only: after a restart the active loop is drawn again).
+        self.last_active_loop_name = None
+        # Soonest scheduled event, for the idle status line: (kind, seconds away)
+        self._next_event = None
 
         # First run after boot uses a short delay so the display updates quickly
         self.first_run = True
@@ -170,7 +178,11 @@ class RefreshTask:
                         self._stop_splash_if_needed()
                         continue
 
-                    self._execute_refresh_action(refresh_action, current_dt, latest_refresh, loop_manager)
+                    try:
+                        self._execute_refresh_action(refresh_action, current_dt, latest_refresh, loop_manager)
+                    except Exception:
+                        self._mark_attempted(refresh_action, current_dt)
+                        raise
                     gc.collect()
 
             except Exception as e:
@@ -180,6 +192,15 @@ class RefreshTask:
                 gc.collect()
             finally:
                 self.refresh_event.set()
+
+    def _mark_attempted(self, refresh_action, current_dt):
+        """A scheduled render that failed or showed nothing still counts as its turn.
+
+        Without this the event stays due and the task would retry it in a tight
+        loop. The plugin is next tried when it is scheduled again.
+        """
+        if not isinstance(refresh_action, ManualRefresh):
+            self.last_display_time = current_dt
 
     def _compute_sleep_time(self, loop_manager):
         """Compute how long to sleep before the next refresh cycle.
@@ -194,6 +215,8 @@ class RefreshTask:
 
         # Pinned plugin uses its own auto-refresh settings
         loop_override = self.device_config.get_loop_override()
+        pinned = bool(loop_override and loop_override.get("type") == "plugin")
+        loop_mode = bool(self.device_config.get_config("loop_enabled", default=True)) and not pinned
         if loop_override and loop_override.get("type") == "plugin":
             pinned_id = loop_override.get("plugin_id")
             pinned_settings = self.device_config.get_config(
@@ -208,10 +231,15 @@ class RefreshTask:
             else:
                 auto_refresh_seconds = self._get_auto_refresh_seconds()
         else:
-            auto_refresh_seconds = self._get_auto_refresh_seconds()
+            auto_refresh_seconds = None if loop_mode else self._get_auto_refresh_seconds()
 
         use_auto_refresh = False
-        if auto_refresh_seconds:
+        self._next_event = None
+        if loop_mode:
+            sleep_time, use_auto_refresh, auto_refresh_seconds = self._loop_mode_wait(
+                loop_manager, loop_override, sleep_time
+            )
+        elif auto_refresh_seconds:
             if auto_refresh_seconds < sleep_time:
                 # The interval runs from the start of the last refresh, so
                 # render and display time come out of the wait
@@ -238,6 +266,88 @@ class RefreshTask:
 
         return sleep_time, use_auto_refresh, auto_refresh_seconds
 
+    def _item_refresh_seconds(self, ref):
+        """Seconds between re-renders while ``ref`` is on screen, or None."""
+        minutes = getattr(ref, "refresh_minutes", None)
+        if not isinstance(minutes, (int, float)) or isinstance(minutes, bool) or minutes <= 0:
+            return None
+        return self._apply_slow_display_floor(round(minutes * 60))
+
+    @staticmethod
+    def _loop_advance_seconds(loop):
+        """Per-loop advance (0 = once per window); None inherits the global rotation."""
+        advance = getattr(loop, "advance_seconds", None)
+        if advance is None:
+            return None
+        try:
+            advance = int(advance)
+        except (TypeError, ValueError):
+            return None
+        return 0 if advance <= 0 else max(5, advance)
+
+    def _sched_state(self, loop_manager, loop_override=None):
+        """Snapshot of config + progress for :func:`loop_schedule.next_events`.
+
+        A forced loop ignores time windows, so it becomes the only loop and is
+        active all day.
+        """
+        forced = None
+        if loop_override and loop_override.get("type") == "loop":
+            forced = loop_manager.get_loop(loop_override.get("loop_name"))
+        sources = [forced] if forced is not None else list(loop_manager.loops)
+
+        specs = []
+        current_index = None
+        for lp in sources:
+            try:
+                start = 0 if forced is not None else parse_hhmm(lp.start_time)
+                end = 1440 if forced is not None else parse_hhmm(lp.end_time)
+            except (ValueError, AttributeError):
+                logger.warning("Loop %r has an invalid time window; ignored", lp.name)
+                continue
+            items = tuple(
+                ItemSpec(ref.plugin_id, self._item_refresh_seconds(ref)) for ref in lp.plugin_order
+            )
+            specs.append(LoopSpec(lp.name, start, end, items, self._loop_advance_seconds(lp)))
+            if lp.name == self.last_active_loop_name:
+                current_index = lp.current_plugin_index
+        return SchedState(
+            loops=tuple(specs),
+            global_advance_seconds=max(5, int(loop_manager.rotation_interval_seconds or 300)),
+            last_active_loop=self.last_active_loop_name,
+            current_index=current_index,
+            last_display=self.last_display_time,
+        )
+
+    def _loop_mode_wait(self, loop_manager, loop_override, fallback):
+        """How long until the display next changes in loop mode.
+
+        Returns (sleep_time, use_auto_refresh, auto_refresh_seconds).
+        """
+        now = self._get_current_datetime()
+        state = self._sched_state(loop_manager, loop_override)
+        events = next_events(state, now)
+        if not events:
+            return fallback, False, None
+
+        first = events[0]
+        delta = max(0.0, (first.at - now).total_seconds())
+        later = next((ev for ev in events if ev.kind != "refresh"), None)
+        self._next_event = (
+            first.kind, delta,
+            None if later is None else max(0.0, (later.at - now).total_seconds()),
+        )
+        sleep_time = min(max(MIN_AUTO_REFRESH_GAP, delta), MAX_SCHEDULE_WAIT)
+        if first.kind != "refresh":
+            return sleep_time, False, None
+        loop = next((lp for lp in state.loops if lp.name == first.loop), None)
+        index = state.current_index
+        seconds = None
+        if loop is not None and index is not None and index < len(loop.items):
+            seconds = loop.items[index].refresh_seconds
+        logger.info(f"Refresh due in {delta:.0f}s for {first.plugin_id or first.loop}")
+        return sleep_time, True, seconds
+
     def _update_idle_status(self, sleep_time, use_auto_refresh, auto_refresh_seconds, loop_manager):
         """Update global status with idle countdown information.
 
@@ -249,7 +359,14 @@ class RefreshTask:
         is_refresh = use_auto_refresh and auto_refresh_seconds and auto_refresh_seconds < loop_interval
 
         loop_remaining = None
-        if loop_enabled:
+        if self._next_event is not None:
+            # Scheduled loop mode: the wait may have been capped, so report the
+            # real time to the next event.
+            kind, delta, delta_turn = self._next_event
+            is_refresh = kind == "refresh"
+            sleep_time = delta
+            loop_remaining = None if delta_turn is None else int(delta_turn)
+        elif loop_enabled:
             if self.last_loop_rotation_time:
                 current_dt = self._get_current_datetime()
                 elapsed = (current_dt - self.last_loop_rotation_time).total_seconds()
@@ -324,8 +441,8 @@ class RefreshTask:
         Priority order:
         1. Manual update request
         2. Pinned plugin switch (if wrong plugin is displayed)
-        3. Loop rotation (if interval elapsed)
-        4. Auto-refresh (if configured and due)
+        3. Loop rotation (a window starts, or the loop's advance slot is due)
+        4. Refresh of the plugin on screen (refresh_minutes, or the pinned plugin's autoRefresh)
         5. First-boot render (loop disabled or plugin pinned)
         6. None (nothing to do this cycle)
 
@@ -348,13 +465,12 @@ class RefreshTask:
         plugin_pin_active = loop_override and loop_override.get("type") == "plugin"
 
         loop_rotation_due = False
+        loop_refresh_due = False
         if loop_enabled and not plugin_pin_active:
-            rotation_interval = loop_manager.rotation_interval_seconds
-            if self.last_loop_rotation_time:
-                elapsed_since_rotation = (current_dt - self.last_loop_rotation_time).total_seconds()
-                loop_rotation_due = elapsed_since_rotation >= rotation_interval
-            else:
-                loop_rotation_due = True  # No rotation tracked yet — first run
+            events = next_events(self._sched_state(loop_manager, loop_override), current_dt)
+            due = events[0] if events and events[0].at <= current_dt else None
+            loop_rotation_due = due is not None and due.kind in ("pending", "advance")
+            loop_refresh_due = due is not None and due.kind == "refresh"
 
         if plugin_pin_active and latest_refresh and latest_refresh.plugin_id != loop_override.get("plugin_id"):
             pinned_id = loop_override.get("plugin_id")
@@ -376,7 +492,7 @@ class RefreshTask:
                 self._set_global_status("refreshing", f"Loading {pname}...", pname, plugin_ref.plugin_id)
                 return refresh_action
 
-        elif use_auto_refresh and self._should_auto_refresh(current_dt):
+        elif loop_refresh_due or (not loop_enabled or plugin_pin_active) and use_auto_refresh and self._should_auto_refresh(current_dt):
             # Auto-refresh the pinned plugin if one is active, otherwise use last-tracked plugin
             if plugin_pin_active:
                 ar_plugin_id = loop_override.get("plugin_id")
@@ -434,6 +550,7 @@ class RefreshTask:
         if plugin_config is None:
             logger.error(f"Plugin config not found for '{refresh_action.get_plugin_id()}'.")
             self._set_global_status("error", f"Plugin not found: {refresh_action.get_plugin_id()}")
+            self._mark_attempted(refresh_action, current_dt)
             return
 
         plugin = get_plugin_instance(plugin_config)
@@ -460,6 +577,7 @@ class RefreshTask:
         if image is None:
             logger.info(f"Plugin returned None, skipping display update. | plugin_id: {plugin_id}")
             self._set_global_status("displayed", f"No update needed: {plugin_name}", plugin_name, plugin_id)
+            self._mark_attempted(refresh_action, current_dt)
             return
 
         # Apply style settings (frames + margins) if configured
@@ -507,15 +625,6 @@ class RefreshTask:
         plugin_settings = getattr(refresh_action, 'plugin_settings', None)
         if plugin_settings is None and hasattr(refresh_action, 'plugin_reference'):
             plugin_settings = dict(refresh_action.plugin_reference.plugin_settings or {})
-            # Derive autoRefresh from loop's per-plugin refresh_interval if not explicit
-            # (ensures ShazamPi-style continuous refresh keeps working while displayed)
-            if not plugin_settings.get('autoRefresh'):
-                ref = refresh_action.plugin_reference
-                if ref.refresh_interval_seconds and ref.refresh_interval_seconds < loop_manager.rotation_interval_seconds:
-                    interval_minutes = ref.refresh_interval_seconds / 60
-                    if interval_minutes > 0:
-                        plugin_settings['autoRefresh'] = str(interval_minutes)
-                        logger.info(f"Deriving autoRefresh={interval_minutes}min from loop refresh_interval for {ref.plugin_id}")
         self._update_auto_refresh_tracking(plugin_settings, current_dt)
 
         # Batch config writes to reduce SD card wear
@@ -844,11 +953,13 @@ class RefreshTask:
         loop = loop_manager.determine_active_loop(current_dt, override=override)
         if not loop:
             loop_manager.active_loop = None
+            self.last_active_loop_name = None
             logger.info("No active loop determined.")
             return None, None
 
         loop_manager.active_loop = loop.name
         if not loop.plugin_order:
+            self.last_active_loop_name = None
             logger.info(f"Active loop '{loop.name}' has no plugins.")
             return None, None
 
@@ -857,6 +968,7 @@ class RefreshTask:
 
         # In loop mode, rotation happens automatically after sleep interval
         plugin_ref = loop.get_next_plugin(weights=weights)
+        self.last_active_loop_name = loop.name
         logger.info(f"Determined next plugin. | active_loop: {loop.name} | plugin_id: {plugin_ref.plugin_id}")
 
         return loop, plugin_ref
@@ -949,12 +1061,11 @@ class LoopRefresh(RefreshAction):
     """Performs refresh using a plugin reference within a loop context.
 
     Unlike PlaylistRefresh, this doesn't use custom settings - plugins use their default configuration.
-    Data refresh is controlled by the plugin_reference's refresh_interval_seconds.
 
     Attributes:
         loop: The Loop object
         plugin_reference: PluginReference to display
-        force: If True, bypass cache and always regenerate image
+        force: Kept for callers; rendering is no longer cached
     """
 
     def __init__(self, loop, plugin_reference, force=False):
@@ -975,51 +1086,22 @@ class LoopRefresh(RefreshAction):
         return self.plugin_reference.plugin_id
 
     def execute(self, plugin, device_config, current_dt: datetime):
-        """Performs a refresh for the plugin reference in loop mode.
+        """Renders the plugin reference when the loop turns to it.
 
-        Checks if the plugin's data needs refreshing based on its refresh interval.
-        If data refresh is needed, generates a new image. Otherwise, uses cached image.
-
-        Special handling: If randomization is enabled (randomizeWpotd, randomizeApod),
-        always generate a new image to get a different random selection.
+        Always generates a fresh image: ``refresh_interval_seconds`` no longer
+        gates rendering. The jpeg is kept as the plugin's last frame. A failure
+        propagates and the screen keeps its last frame; the refresh task does
+        not retry until the plugin is next scheduled.
         """
-        # Determine the file path for the plugin's image
         plugin_image_path = os.path.join(device_config.plugin_image_dir, f"loop_{self.plugin_reference.plugin_id}.jpg")
 
-        # Check if this plugin has randomization enabled
-        settings = self.plugin_reference.plugin_settings or {}
-        is_randomized = (
-            settings.get("randomizeWpotd") == "true" or
-            settings.get("randomizeApod") == "true"
-        )
-
-        # Check if data refresh is needed (or forced, or randomized)
-        if self.force or is_randomized or self.plugin_reference.should_refresh(current_dt):
-            reason = "forced" if self.force else ("randomized" if is_randomized else "interval elapsed")
-            logger.info(f"Refreshing plugin data ({reason}). | plugin_id: '{self.plugin_reference.plugin_id}'")
-            # Generate a new image with plugin's settings (or empty dict if none)
-            image = plugin.generate_image(self.plugin_reference.plugin_settings, device_config)
-            if image is None:
-                return None  # Plugin opted to skip (e.g., grace period)
-            # Save cache as JPEG (much faster than PNG on Pi)
-            cache_img = image.convert("RGB") if image.mode != "RGB" else image
-            cache_img.save(plugin_image_path, "JPEG", quality=90)
-            self.plugin_reference.latest_refresh_time = current_dt.isoformat()
-        else:
-            logger.info(f"Plugin data still fresh, using cached image. | plugin_id: {self.plugin_reference.plugin_id}")
-            # Load the existing image from disk if it exists (check legacy .png too)
-            legacy_png = plugin_image_path.replace(".jpg", ".png")
-            if not os.path.exists(plugin_image_path) and os.path.exists(legacy_png):
-                plugin_image_path = legacy_png
-            if os.path.exists(plugin_image_path):
-                with Image.open(plugin_image_path) as img:
-                    image = img.copy()
-            else:
-                # First time displaying this plugin, generate new image
-                logger.info(f"No cached image found, generating new image. | plugin_id: {self.plugin_reference.plugin_id}")
-                image = plugin.generate_image(self.plugin_reference.plugin_settings, device_config)
-                cache_img = image.convert("RGB") if image.mode != "RGB" else image
-                cache_img.save(plugin_image_path, "JPEG", quality=90)
-                self.plugin_reference.latest_refresh_time = current_dt.isoformat()
+        logger.info(f"Rendering plugin. | plugin_id: '{self.plugin_reference.plugin_id}'")
+        image = plugin.generate_image(self.plugin_reference.plugin_settings, device_config)
+        if image is None:
+            return None  # Plugin opted to skip (e.g., grace period)
+        # Save cache as JPEG (much faster than PNG on Pi)
+        cache_img = image.convert("RGB") if image.mode != "RGB" else image
+        cache_img.save(plugin_image_path, "JPEG", quality=90)
+        self.plugin_reference.latest_refresh_time = current_dt.isoformat()
 
         return image

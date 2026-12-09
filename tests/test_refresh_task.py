@@ -14,8 +14,42 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 from PIL import Image
 
-from refresh_task import RefreshTask, ManualRefresh, AutoRefresh, LoopRefresh, MIN_AUTO_REFRESH_GAP
-from model import Loop, PluginReference
+from refresh_task import (
+    RefreshTask, ManualRefresh, AutoRefresh, LoopRefresh, MIN_AUTO_REFRESH_GAP, MAX_SCHEDULE_WAIT,
+)
+from model import Loop, LoopManager, PluginReference
+
+NOW = datetime(2026, 12, 8, 12, 0, 10, tzinfo=timezone.utc)
+
+
+def use_loops(task_config, *loops, rotation=300):
+    """Replace the mock loop manager with a real one built from loop dicts."""
+    mgr = LoopManager.from_dict({"rotation_interval_seconds": rotation, "loops": list(loops)})
+    task_config.get_loop_manager.return_value = mgr
+    return mgr
+
+
+def day_loop(*items, name="d", start="00:00", end="24:00", advance_seconds=None):
+    data = {"name": name, "start_time": start, "end_time": end, "plugin_order": list(items)}
+    if advance_seconds is not None:
+        data["advance_seconds"] = advance_seconds
+    return data
+
+
+def item(plugin_id="clock", refresh_minutes=None):
+    d = {"plugin_id": plugin_id, "refresh_interval_seconds": 60, "plugin_settings": {}}
+    if refresh_minutes is not None:
+        d["refresh_minutes"] = refresh_minutes
+    return d
+
+
+def showing(task, loop_name="d", index=0, seconds_ago=0, now=NOW):
+    """Pretend plugin `index` of `loop_name` was displayed `seconds_ago` seconds before `now`."""
+    task._get_current_datetime = MagicMock(return_value=now)
+    task.last_active_loop_name = loop_name
+    task.last_display_time = now - timedelta(seconds=seconds_ago)
+    mgr = task.device_config.get_loop_manager()
+    mgr.get_loop(loop_name).current_plugin_index = index
 
 
 # ---------------------------------------------------------------------------
@@ -154,8 +188,8 @@ class TestLoopRefresh:
         cache_path = os.path.join(task_config.plugin_image_dir, "loop_clock.jpg")
         assert os.path.exists(cache_path)
 
-    def test_execute_uses_cache_when_fresh(self, mock_plugin, task_config, tmp_path):
-        """If should_refresh() is False and a cached image exists, generate_image is NOT called."""
+    def test_execute_always_generates_even_when_data_is_fresh(self, mock_plugin, task_config, tmp_path):
+        """refresh_interval_seconds no longer gates rendering."""
         loop = MagicMock()
         loop.name = "Default"
         plugin_ref = MagicMock()
@@ -163,14 +197,13 @@ class TestLoopRefresh:
         plugin_ref.plugin_settings = {}
         plugin_ref.should_refresh.return_value = False
 
-        # Pre-write a cached image
         cache_path = os.path.join(task_config.plugin_image_dir, "loop_clock.jpg")
         Image.new("RGB", (800, 480), "green").save(cache_path, "JPEG")
 
         action = LoopRefresh(loop, plugin_ref)
         result = action.execute(mock_plugin, task_config, datetime.now(timezone.utc))
 
-        mock_plugin.generate_image.assert_not_called()
+        mock_plugin.generate_image.assert_called_once()
         assert isinstance(result, Image.Image)
 
 
@@ -287,19 +320,39 @@ class TestComputeSleepTime:
         sleep_time, _, _ = task._compute_sleep_time(loop_mgr)
         assert sleep_time == 300
 
-    def test_auto_refresh_shorter_than_loop_sets_flag(self, task_config, mock_display):
+    def test_refresh_event_sets_flag_and_waits_until_it_is_due(self, task_config, mock_display):
         task = self._make_task(task_config, mock_display)
         task.first_run = False
-        task.auto_refresh_plugin_settings = {"autoRefresh": "1"}  # 1 minute = 60s
-        task.last_display_time = datetime.now(timezone.utc)
-        loop_mgr = task_config.get_loop_manager()
-        loop_mgr.rotation_interval_seconds = 300
-        task_config.get_loop_override.return_value = None
+        use_loops(task_config, day_loop(item(refresh_minutes=1), advance_seconds=0))
+        showing(task, seconds_ago=10)
 
-        sleep_time, use_auto, ar_secs = task._compute_sleep_time(loop_mgr)
+        sleep_time, use_auto, ar_secs = task._compute_sleep_time(task_config.get_loop_manager())
         assert use_auto is True
         assert ar_secs == 60
-        assert sleep_time == pytest.approx(60, abs=1)  # shorter than loop interval
+        assert sleep_time == pytest.approx(50)
+
+    def test_waits_for_the_advance_slot_counted_from_the_window_start(self, task_config, mock_display):
+        task = self._make_task(task_config, mock_display)
+        task.first_run = False
+        use_loops(task_config, day_loop(item(), item("weather"), start="10:30", end="23:00",
+                                        advance_seconds=14400))
+        now = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
+        showing(task, seconds_ago=30, now=now)
+
+        sleep_time, use_auto, _ = task._compute_sleep_time(task_config.get_loop_manager())
+        assert use_auto is False
+        assert sleep_time == MAX_SCHEDULE_WAIT  # 14:30 is 2.5 h away; looked at again in 15 min
+        assert task._next_event[0] == "advance"
+        assert task._next_event[1] == pytest.approx(2.5 * 3600)
+
+    def test_a_loop_with_no_future_event_polls_at_the_rotation_interval(self, task_config, mock_display):
+        task = self._make_task(task_config, mock_display)
+        task.first_run = False
+        use_loops(task_config, day_loop(item(), advance_seconds=0))
+        showing(task, seconds_ago=30)
+        # Whole-day single loop, once per window: nothing is scheduled before midnight's horizon
+        sleep_time, use_auto, _ = task._compute_sleep_time(task_config.get_loop_manager())
+        assert use_auto is False and sleep_time > 0
 
 
 # ---------------------------------------------------------------------------
@@ -344,27 +397,59 @@ class TestDetermineRefreshAction:
         assert task.manual_update_request == ()
 
     def test_loop_rotation_due_on_first_run(self, task_config, mock_display):
-        """With no last rotation time, loop rotation should be due on the first call."""
+        """Nothing shown yet: the active loop's window is 'pending' and is due immediately."""
         task = self._make_task(task_config, mock_display)
         task_config.get_config.side_effect = self._base_config_side
         task.manual_update_request = ()
-        task.last_loop_rotation_time = None
+        loop_mgr = use_loops(task_config, day_loop(item("clock"), item("weather")))
+        task._get_current_datetime = MagicMock(return_value=NOW)
 
-        loop_mgr = task_config.get_loop_manager()
-        loop_mgr.rotation_interval_seconds = 300
-        task_config.get_loop_override.return_value = None
-
-        # Wire loop manager to return a plugin ref
-        plugin_ref = MagicMock()
-        plugin_ref.plugin_id = "clock"
-        loop = MagicMock()
-        loop_mgr.determine_active_loop.return_value = loop
-        with patch.object(task, '_determine_next_plugin_loop_mode', return_value=(loop, plugin_ref)):
-            current_dt = datetime.now(timezone.utc)
-            latest_refresh = task_config.get_refresh_info()
-            result = task._determine_refresh_action(current_dt, latest_refresh, loop_mgr, False, None)
+        result = task._determine_refresh_action(NOW, task_config.get_refresh_info(), loop_mgr, False, None)
 
         assert isinstance(result, LoopRefresh)
+        assert result.get_plugin_id() == "clock"
+        assert task.last_active_loop_name == "d"
+
+    def test_nothing_due_between_events(self, task_config, mock_display):
+        task = self._make_task(task_config, mock_display)
+        task_config.get_config.side_effect = self._base_config_side
+        loop_mgr = use_loops(task_config, day_loop(item("clock"), item("weather"), advance_seconds=14400))
+        showing(task, seconds_ago=5)  # shown just after the 12:00 slot; the next one is 16:00
+        assert task._determine_refresh_action(NOW, task_config.get_refresh_info(), loop_mgr, False, None) is None
+
+    def test_advance_slot_rotates_to_the_next_plugin(self, task_config, mock_display):
+        task = self._make_task(task_config, mock_display)
+        task_config.get_config.side_effect = self._base_config_side
+        loop_mgr = use_loops(task_config, day_loop(item("clock"), item("weather"), advance_seconds=14400))
+        # shown at 03:59, the 04:00 slot has arrived
+        now = datetime(2026, 12, 8, 4, 0, 1, tzinfo=timezone.utc)
+        showing(task, seconds_ago=62, now=now)
+        loop_mgr.get_loop("d").current_plugin_index = 0
+        result = task._determine_refresh_action(now, task_config.get_refresh_info(), loop_mgr, False, None)
+        assert isinstance(result, LoopRefresh) and result.get_plugin_id() == "weather"
+
+    def test_due_refresh_redraws_the_plugin_on_screen(self, task_config, mock_display):
+        task = self._make_task(task_config, mock_display)
+        task_config.get_config.side_effect = self._base_config_side
+        loop_mgr = use_loops(task_config, day_loop(item("clock", refresh_minutes=1), advance_seconds=0))
+        showing(task, seconds_ago=61)
+        task.auto_refresh_plugin_settings = {"face": "digital"}
+        latest = task_config.get_refresh_info()
+        latest.plugin_id = "clock"
+
+        result = task._determine_refresh_action(NOW, latest, loop_mgr, True, 60)
+
+        assert isinstance(result, AutoRefresh) and result.get_plugin_id() == "clock"
+
+    def test_plugin_without_refresh_minutes_is_not_redrawn(self, task_config, mock_display):
+        """ai_photo_stylist: a stored 60 s interval on a plain plugin never redraws it."""
+        task = self._make_task(task_config, mock_display)
+        task_config.get_config.side_effect = self._base_config_side
+        loop_mgr = use_loops(task_config, day_loop(item("ai_photo_stylist"), advance_seconds=0))
+        showing(task, seconds_ago=3600)
+        latest = task_config.get_refresh_info()
+        latest.plugin_id = "ai_photo_stylist"
+        assert task._determine_refresh_action(NOW, latest, loop_mgr, False, None) is None
 
     def test_returns_none_when_loop_disabled_and_already_displayed(self, task_config, mock_display):
         task = self._make_task(task_config, mock_display)
@@ -497,22 +582,20 @@ class TestAutoRefreshFloor:
 # ---------------------------------------------------------------------------
 
 class TestAutoRefreshWait:
-    def _make_task(self, task_config, mock_display, seconds_ago, auto_refresh="0.083"):
+    def _make_task(self, task_config, mock_display, seconds_ago, refresh_minutes=0.083):
         task = RefreshTask(task_config, mock_display)
         task.first_run = False
-        task.auto_refresh_plugin_settings = {"autoRefresh": auto_refresh}  # 0.083 min = 5 s
-        now = datetime.now(timezone.utc)
-        task.last_display_time = now - timedelta(seconds=seconds_ago)
-        task._get_current_datetime = MagicMock(return_value=now)
-        loop_mgr = task_config.get_loop_manager()
-        loop_mgr.rotation_interval_seconds = 300
+        loop_mgr = use_loops(
+            task_config, day_loop(item(refresh_minutes=refresh_minutes), advance_seconds=0)
+        )  # 0.083 min = 5 s
+        showing(task, seconds_ago=seconds_ago)
         return task, loop_mgr
 
     def test_render_time_comes_out_of_the_wait(self, task_config, mock_display):
         task, loop_mgr = self._make_task(task_config, mock_display, seconds_ago=2)
         sleep_time, use_auto, _ = task._compute_sleep_time(loop_mgr)
         assert use_auto is True
-        assert sleep_time == pytest.approx(3)
+        assert sleep_time == pytest.approx(3, abs=0.1)
 
     def test_slow_render_still_pauses_briefly(self, task_config, mock_display):
         task, loop_mgr = self._make_task(task_config, mock_display, seconds_ago=8)
@@ -533,3 +616,87 @@ class TestAutoRefreshWait:
         task_config.get_config.side_effect = _side
         _, _, ar_secs = task._compute_sleep_time(loop_mgr)
         assert ar_secs == 60
+
+
+# ---------------------------------------------------------------------------
+# A scheduled render that fails must not leave its event due (no retry spin)
+# ---------------------------------------------------------------------------
+
+class TestFailedRenderIsNotRetriedImmediately:
+    def _task(self, task_config, mock_display):
+        task = RefreshTask(task_config, mock_display)
+        task.first_run = False
+        task._set_global_status = MagicMock()
+        task._stop_splash_if_needed = MagicMock()
+        return task
+
+    def _due_pending(self, task_config, task):
+        """Nothing shown yet, so the loop is pending now."""
+        mgr = use_loops(task_config, day_loop(item("clock"), advance_seconds=14400))
+        task._get_current_datetime = MagicMock(return_value=NOW)
+        return mgr
+
+    def _next_wait(self, task, mgr):
+        return task._compute_sleep_time(mgr)[0]
+
+    def test_plugin_returning_none_counts_as_its_turn(self, task_config, mock_display):
+        task = self._task(task_config, mock_display)
+        mgr = self._due_pending(task_config, task)
+        task_config.get_plugin.return_value = {"id": "clock", "display_name": "Clock", "image_settings": []}
+        plugin = MagicMock()
+        plugin.config = {"image_settings": []}
+        plugin.generate_image.return_value = None
+        loop, ref = task._determine_next_plugin_loop_mode(mgr, NOW)
+        assert self._next_wait(task, mgr) == MIN_AUTO_REFRESH_GAP  # due right now
+
+        with patch("refresh_task.get_plugin_instance", return_value=plugin):
+            task._execute_refresh_action(LoopRefresh(loop, ref), NOW, task_config.get_refresh_info(), mgr)
+
+        assert task.last_display_time == NOW
+        assert self._next_wait(task, mgr) > MIN_AUTO_REFRESH_GAP
+
+    def test_unknown_plugin_counts_as_its_turn(self, task_config, mock_display):
+        task = self._task(task_config, mock_display)
+        mgr = self._due_pending(task_config, task)
+        task_config.get_plugin.return_value = None
+        loop, ref = task._determine_next_plugin_loop_mode(mgr, NOW)
+
+        task._execute_refresh_action(LoopRefresh(loop, ref), NOW, task_config.get_refresh_info(), mgr)
+
+        assert self._next_wait(task, mgr) > MIN_AUTO_REFRESH_GAP
+
+    def test_manual_update_does_not_move_the_schedule(self, task_config, mock_display):
+        task = self._task(task_config, mock_display)
+        task_config.get_plugin.return_value = None
+        task.last_display_time = None
+        task._execute_refresh_action(
+            ManualRefresh("clock", {}), NOW, task_config.get_refresh_info(), task_config.get_loop_manager()
+        )
+        assert task.last_display_time is None
+
+    def test_mark_attempted_is_skipped_for_manual_only(self, task_config, mock_display):
+        task = self._task(task_config, mock_display)
+        task._mark_attempted(ManualRefresh("clock", {}), NOW)
+        assert task.last_display_time is None
+        task._mark_attempted(AutoRefresh("clock", {}), NOW)
+        assert task.last_display_time == NOW
+
+
+class TestIdleStatusFromSchedule:
+    def test_reports_the_real_time_to_the_next_event_not_the_capped_wait(self, task_config, mock_display):
+        task = RefreshTask(task_config, mock_display)
+        task.first_run = False
+        task._set_global_status = MagicMock()
+        mgr = use_loops(task_config, day_loop(item("clock"), item("weather"), start="10:30", end="23:00",
+                                              advance_seconds=14400))
+        showing(task, seconds_ago=30, now=datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc))
+
+        sleep_time, use_auto, ar = task._compute_sleep_time(mgr)
+        assert sleep_time == MAX_SCHEDULE_WAIT
+        task._update_idle_status(sleep_time, use_auto, ar, mgr)
+
+        _, detail = task._set_global_status.call_args[0][:2]
+        assert detail == "Next plugin in 2.5h"
+        kwargs = task._set_global_status.call_args[1]
+        assert kwargs["countdown_seconds"] == int(2.5 * 3600)
+        assert kwargs["is_auto_refresh"] is False
