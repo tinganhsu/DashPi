@@ -8,6 +8,7 @@ import threading
 from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash, check_password_hash
 from model import RefreshInfo, LoopManager
+from schedule_migration import migrate_schedule
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,11 @@ class Config:
         self.plugins_list = self.read_plugins_list()
         self.loop_manager = self.load_loop_manager()
         self.refresh_info = self.load_refresh_info()
+        try:
+            migrate_schedule(self)
+        except Exception:
+            # Never keep the device from booting; it is retried on the next start.
+            logger.exception("Schedule migration failed; continuing with the old fields")
         # Load .env once at startup
         load_dotenv(override=True)
 
