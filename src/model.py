@@ -190,10 +190,14 @@ class Loop:
         plugin_order (list): Ordered list of PluginReference objects.
         current_plugin_index (int): Index of the currently displayed plugin.
         randomize (bool): If True, randomly select next plugin instead of sequential order.
+        advance_seconds (int | None): How often this loop moves to its next plugin,
+            counted from the window's start time. None inherits the global rotation
+            interval; 0 shows one plugin per window.
     """
 
-    def __init__(self, name, start_time, end_time, plugin_order=None, current_plugin_index=None, randomize=False, next_plugin_index=None):
+    def __init__(self, name, start_time, end_time, plugin_order=None, current_plugin_index=None, randomize=False, next_plugin_index=None, advance_seconds=None):
         self.name = name
+        self.advance_seconds = advance_seconds
         self.start_time = start_time
         self.end_time = end_time
         self.plugin_order = [PluginReference.from_dict(p) for p in (plugin_order or [])]
@@ -346,7 +350,7 @@ class Loop:
         return self._cached_time_range_minutes
 
     def to_dict(self):
-        return {
+        d = {
             "name": self.name,
             "start_time": self.start_time,
             "end_time": self.end_time,
@@ -355,6 +359,10 @@ class Loop:
             "randomize": self.randomize,
             "next_plugin_index": self.next_plugin_index
         }
+        # Optional: older readers ignore it, and unset loops keep their old shape.
+        if self.advance_seconds is not None:
+            d["advance_seconds"] = self.advance_seconds
+        return d
 
     @classmethod
     def from_dict(cls, data):
@@ -366,6 +374,7 @@ class Loop:
             current_plugin_index=data.get("current_plugin_index"),
             randomize=data.get("randomize", False),
             next_plugin_index=data.get("next_plugin_index"),
+            advance_seconds=data.get("advance_seconds"),
         )
 
 
@@ -381,10 +390,13 @@ class PluginReference:
         plugin_settings (dict): Optional settings for the plugin. If None/empty, plugin uses defaults.
         latest_refresh_time (str): ISO timestamp of last data refresh.
         weight (float): Base weight for random loop selection (default 1.0).
+        refresh_minutes (float | None): Re-render this plugin every N minutes while it
+            is on screen. None (or 0) means only when the loop rotates to it.
     """
 
-    def __init__(self, plugin_id, refresh_interval_seconds, plugin_settings=None, latest_refresh_time=None, weight=1.0):
+    def __init__(self, plugin_id, refresh_interval_seconds, plugin_settings=None, latest_refresh_time=None, weight=1.0, refresh_minutes=None):
         self.plugin_id = plugin_id
+        self.refresh_minutes = refresh_minutes
         self.refresh_interval_seconds = refresh_interval_seconds
         self.plugin_settings = plugin_settings or {}
         self.latest_refresh_time = latest_refresh_time
@@ -413,6 +425,8 @@ class PluginReference:
         }
         if self.weight != 1.0:
             d["weight"] = self.weight
+        if self.refresh_minutes is not None:
+            d["refresh_minutes"] = self.refresh_minutes
         return d
 
     @classmethod
@@ -422,5 +436,6 @@ class PluginReference:
             refresh_interval_seconds=data["refresh_interval_seconds"],
             plugin_settings=data.get("plugin_settings", {}),
             latest_refresh_time=data.get("latest_refresh_time"),
-            weight=data.get("weight", 1.0)
+            weight=data.get("weight", 1.0),
+            refresh_minutes=data.get("refresh_minutes"),
         )
