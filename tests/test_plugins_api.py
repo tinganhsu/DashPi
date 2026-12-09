@@ -1093,3 +1093,33 @@ class TestAvianCollage:
         assert out.mode == "RGB"
         assert out.getpixel((5, 5)) == (255, 255, 255)
         assert out.getpixel((400, 240)) == (200, 40, 30)
+
+
+class TestWeatherKeyNotLogged:
+    """The OpenWeatherMap key is in the request URL; a network error must not log it."""
+
+    KEY = "owm-secret-key-123456"
+
+    def test_network_error_does_not_log_or_chain_the_key(self, caplog):
+        from unittest.mock import MagicMock, patch
+        import pytest as _pytest
+        from plugins.weather.weather import Weather
+
+        plugin = Weather(WEATHER_CONFIG)
+        cfg = MagicMock()
+        cfg.load_env_key.return_value = self.KEY
+        cfg.get_config.side_effect = lambda key, default=None: {
+            "timezone": "UTC", "time_format": "24h"}.get(key, default)
+        err = ConnectionError(
+            "Max retries exceeded with url: /data/3.0/onecall?lat=25&lon=121&units=metric"
+            f"&exclude=minutely&appid={self.KEY}"
+        )
+        settings = {"latitude": "25", "longitude": "121", "units": "metric",
+                    "weatherProvider": "OpenWeatherMap", "locationName": "x"}
+        with patch.object(Weather, "get_weather_data", side_effect=err):
+            with _pytest.raises(RuntimeError) as excinfo:
+                plugin.generate_image(settings, cfg)
+
+        assert self.KEY not in caplog.text
+        assert "appid=***" in caplog.text
+        assert excinfo.value.__cause__ is None and excinfo.value.__suppress_context__

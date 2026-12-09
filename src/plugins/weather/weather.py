@@ -319,8 +319,15 @@ class Weather(BasePlugin):
 
             template_params['title'] = title
         except Exception as e:
-            logger.error(f"{weather_provider} request failed: {str(e)}")
-            raise RuntimeError(f"{weather_provider} request failure, please check logs.")
+            # The OpenWeatherMap key is in the request URL (appid=), and a network
+            # error repeats that URL: redact it, and drop the original exception so
+            # its traceback cannot carry the key either.
+            message = str(e)
+            secret = (device_config.load_env_key("OPEN_WEATHER_MAP_SECRET") or "").strip()
+            if len(secret) >= 6:
+                message = message.replace(secret, "***")
+            logger.error(f"{weather_provider} request failed: {message}")
+            raise RuntimeError(f"{weather_provider} request failure, please check logs.") from None
        
         dimensions = device_config.get_resolution()
         if device_config.get_config("orientation") == "vertical":
